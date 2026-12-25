@@ -1,28 +1,32 @@
-# Storm Chase WebApp hébergée
+# Objectif foudre
 
-## Contenu
-- `app.py` : backend FastAPI
-- `weather_logic.py` : logique météo et scoring V2
-- `static/index.html` : interface WebApp
-- `render.yaml` : déploiement Render
-- `Procfile` : compatible Railway
+Touche la carte de France : l'app mesure la vue depuis cet endroit.
 
-## Déploiement Render
-1. Mets ce dossier dans un dépôt GitHub.
-2. Sur Render, crée un **Web Service** depuis le dépôt.
-3. Render peut lire `render.yaml` automatiquement.
-4. L'app sera disponible sur une URL publique.
+- **Champ de vision (°)** : le plus grand secteur d'un seul tenant où l'on voit à plus de 5 km.
+- **Profondeur (m)** : la distance du sol visible le plus lointain, jusqu'à 200 km.
+- **Dénivelé (m)** : l'altitude du lieu au-dessus du point bas visible à moins de 10 km.
 
-## Déploiement Railway
-1. Mets ce dossier dans un dépôt GitHub.
-2. Sur Railway, crée un projet depuis ce dépôt.
-3. Commande de démarrage : `uvicorn app:app --host 0.0.0.0 --port $PORT`
+Le calcul cherche le meilleur endroit dégagé à moins de 60 m du point touché. Les arbres et
+bâtiments sont pris en compte jusqu'à 10 km (LiDAR HD de l'IGN), puis seul le terrain nu compte.
 
-## Endpoints
-- `/` : WebApp
-- `/api/latest` : JSON météo calculé côté serveur
-- `/api/health` : test rapide
+## Fichiers
 
-## Comportement
-- cache serveur 15 min
-- si un refresh échoue, le backend renvoie la dernière version en cache si elle existe
+- `viewpoint.py` : téléchargement du relief et calcul des mesures.
+- `store.py` : mémoire des points déjà calculés (SQLite).
+- `app.py` : serveur FastAPI.
+- `static/` : carte et fiche.
+
+## Lancer
+
+```bash
+pip install -r requirements.txt
+uvicorn app:app --port 8000
+python -m unittest discover tests   # demande aussi httpx
+```
+
+## Railway
+
+- `DATA_DIR` : dossier du volume, par exemple `/data`. Sans volume, les points sont recalculés après chaque déploiement.
+- `MALLOC_ARENA_MAX=2` : limite la mémoire facturée.
+
+L'ancienne app (météo, orages, étoiles) reste sur la branche `feat/horizon-spots`.

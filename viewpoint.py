@@ -88,29 +88,19 @@ def fetch_grid(layer: str, lon: float, lat: float, half_m: float, px: int) -> Gr
 
 def load_terrain(lon: float, lat: float) -> dict:
     """Télécharge les dalles. Là où le LiDAR HD manque, on complète avec le terrain nu."""
-    jobs = {"ground": (LIDAR_GROUND, 500, 1000)}
-    for i, (half, px, surface) in enumerate(LEVELS):
-        if surface:
-            jobs[f"surface{i}"] = (surface, half, px)
-        jobs[f"terrain{i}"] = (TERRAIN, half, px)
+    jobs = [(LIDAR_GROUND, 500, 1000)] + [(surface or TERRAIN, half, px) for half, px, surface in LEVELS]
     with ThreadPoolExecutor(3) as pool:
-        futures = {k: pool.submit(fetch_grid, v[0], lon, lat, v[1], v[2]) for k, v in jobs.items()}
-        got = {k: f.result() for k, f in futures.items()}
+        ground, *levels = pool.map(lambda j: fetch_grid(j[0], lon, lat, j[1], j[2]), jobs)
 
-    def filled(top: Grid, base: Grid) -> Grid:
-        top.z = np.where(np.isnan(top.z), base.z, top.z)
-        return top
+    def fill(top: Grid, half: float, px: int) -> float:
+        holes = np.isnan(top.z)
+        if holes.any():
+            top.z[holes] = fetch_grid(TERRAIN, lon, lat, half, px).z[holes]
+        return 1.0 - float(holes.mean())
 
-    levels, coverage = [], 1.0
-    for i, (_, _, surface) in enumerate(LEVELS):
-        base = got[f"terrain{i}"]
-        if surface:
-            top = got[f"surface{i}"]
-            coverage = min(coverage, float(np.mean(~np.isnan(top.z))))
-            base = filled(top, base)
-        levels.append(base)
-    return {"levels": levels, "ground": filled(got["ground"], got["terrain0"]),
-            "lidar_coverage": coverage}
+    fill(ground, 500, 1000)
+    coverage = min(fill(grid, half, px) for grid, (half, px, surface) in zip(levels, LEVELS) if surface)
+    return {"levels": levels, "ground": ground, "lidar_coverage": coverage}
 
 
 def trace(terrain: dict, lon: float, lat: float, azimuths, thin: int = 1) -> dict:
@@ -120,22 +110,28 @@ def trace(terrain: dict, lon: float, lat: float, azimuths, thin: int = 1) -> dic
     if math.isnan(ground):
         raise ValueError("Altitude inconnue à cet endroit.")
     eye, start = ground + EYE_M, NEAR_IGNORE_M
-    ds, zs = [], []
+    legs = []
     for grid in terrain["levels"]:
-        d = np.arange(start, grid.half_m * 0.98, grid.step_m * thin)
-        lo, la = destination(lon, lat, azimuths[:, None], d[None, :])
-        ds.append(d)
-        zs.append(grid.sample(lo, la))
+        legs.append(np.arange(start, grid.half_m * 0.98, grid.step_m * thin))
         start = grid.half_m * 0.98
-    d, z = np.concatenate(ds), np.concatenate(zs, axis=1)
-    slope = (z - eye - (1 - REFRACTION) * d * d / (2 * EARTH_M)) / d
-    slope = np.where(np.isnan(slope), -np.inf, slope)
-    top = np.maximum.accumulate(slope, axis=1)
-    visible = (slope >= top) & np.isfinite(slope)
+    d = np.concatenate(legs)
+    drop = (1 - REFRACTION) * d * d / (2 * EARTH_M)
+    zs, seen, tops = [], [], []
+    for i in range(0, len(azimuths), 60):   # par paquets, pour limiter la mémoire
+        az = azimuths[i:i + 60, None]
+        z = np.concatenate([grid.sample(*destination(lon, lat, az, leg[None, :]))
+                            for grid, leg in zip(terrain["levels"], legs)], axis=1).astype("float32")
+        slope = (z - eye - drop) / d
+        slope[np.isnan(slope)] = -np.inf
+        top = np.maximum.accumulate(slope, axis=1)
+        zs.append(z)
+        seen.append((slope >= top) & np.isfinite(slope))
+        tops.append(top[:, -1])
+    visible = np.concatenate(seen)
     last = visible.shape[1] - 1 - np.argmax(visible[:, ::-1], axis=1)
-    return {"azimuths": azimuths, "d": d, "z": z, "visible": visible, "ground": ground,
+    return {"azimuths": azimuths, "d": d, "z": np.concatenate(zs), "visible": visible, "ground": ground,
             "depth": np.where(visible.any(axis=1), d[last], 0.0),
-            "horizon_deg": np.degrees(np.arctan(top[:, -1]))}
+            "horizon_deg": np.degrees(np.arctan(np.concatenate(tops)))}
 
 
 def open_sectors(is_open, step: float, max_gap_deg: float = MAX_GAP_DEG) -> list[tuple[float, float]]:
@@ -221,3 +217,26 @@ def landmark_visible(terrain: dict, lon: float, lat: float, target_lon: float, t
     mask = math.degrees(math.atan(np.nanmax(slope[before])))
     angle = math.degrees(math.atan((target_alt_m - eye - (1 - REFRACTION) * dist ** 2 / (2 * EARTH_M)) / dist))
     return {"visible": angle > mask, "margin_deg": angle - mask, "azimuth": azimuth, "distance_m": dist}
+
+
+def visible_overlay(ray: dict, lon: float, lat: float, half_m: float = 20000, px: int = 800) -> tuple[bytes, list]:
+    """Image PNG transparente des zones visibles, avec ses coins [ouest, sud, est, nord]."""
+    dlat = half_m / M_PER_DEG
+    dlon = dlat / math.cos(math.radians(lat))
+    c = (np.arange(px) + 0.5) / px * 2 * half_m - half_m
+    x, y = np.meshgrid(c, -c)
+    dist = np.hypot(x, y)
+    n = len(ray["azimuths"])
+    row = np.round(np.degrees(np.arctan2(x, y)) % 360 / 360 * n).astype(int) % n
+    half_px = half_m / px
+    lo = np.searchsorted(ray["d"], dist - half_px)
+    hi = np.searchsorted(ray["d"], dist + half_px)
+    # nombre d'échantillons visibles traversés par le pixel
+    count = np.zeros((n, len(ray["d"]) + 1), dtype="int32")
+    np.cumsum(ray["visible"], axis=1, out=count[:, 1:])
+    seen = (count[row, hi] > count[row, lo]) & (dist <= half_m)
+    image = Image.fromarray(seen.astype("uint8"), mode="P")
+    image.putpalette([0, 0, 0, 196, 0, 122])
+    out = io.BytesIO()
+    image.save(out, "PNG", transparency=0, bits=1)
+    return out.getvalue(), [lon - dlon, lat - dlat, lon + dlon, lat + dlat]
